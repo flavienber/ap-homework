@@ -1,0 +1,380 @@
+# AP2 · 2 — Une somme de produits
+
+```elixir
+# La brique d'affichage du cours, facultative : elle dessine les arbres, montre
+# la frontière d'un lecteur et filme un évaluateur. Sans réseau, chaque fonction
+# rend simplement ce que votre code rend ; tout le reste du carnet fonctionne.
+try do
+  Mix.install([{:kino, "~> 0.18"}, {:req, "~> 0.5"}])
+  Code.eval_string(Req.get!("https://ap-2026.noce.fr/lib/cours_ap.exs").body)
+  :brique_chargee
+rescue
+  _hors_ligne ->
+    defmodule CoursAP.Arbre do
+      def afficher(tree), do: tree
+      def film(tree, eval), do: eval.(tree)
+    end
+
+    defmodule CoursAP.Lecteur do
+      def essayer(tokens, lecteur), do: lecteur.(tokens)
+    end
+
+    :sans_brique
+end
+```
+
+## Notre focus
+
+Le lecteur du carnet 1 construit pour `1.0 + 2.0 * 3.0` un arbre qui vaut
+`9.0`. Nous voulons celui des mathématiques, qui vaut `7.0` : la
+multiplication doit être lue **en entier** avant que l'addition reprenne la
+main. L'idée tient en une phrase : une somme est faite de produits, et un
+produit d'opérandes. Écrivez à la main les arbres de ces trois textes, avec
+les priorités et le groupement à gauche ; votre lecteur les vérifiera.
+
+```text
+1.0 + 2.0 * 3.0
+2.0 * 3.0 + 4.0
+8.0 / 2.0 / 2.0
+```
+
+```elixir
+tree_1 = nil  # 1.0 + 2.0 * 3.0
+tree_2 = nil  # 2.0 * 3.0 + 4.0
+tree_3 = nil  # 8.0 / 2.0 / 2.0
+```
+
+Comparez votre premier arbre à celui de droite : la racine est l'opération
+faite en dernier.
+
+![Le même texte, 1.0 + 2.0 * 3.0, donne deux arbres : avec la règle uniforme, la multiplication est la racine et l'addition son enfant gauche, valeur 9.0 ; avec les priorités, l'addition est la racine et la multiplication son enfant droit, valeur 7.0](https://ap-2026.noce.fr/diagrams/ap2/arbres-uniforme-priorites.svg)
+
+## Les briques fournies
+
+Le lexer et `ArithmeticOps` sont ceux du carnet 1 ; évaluez-les tels quels.
+
+```elixir
+defmodule DecimalLiteral do
+  def read(source) do
+    case Regex.run(~r/^[0-9]+\.[0-9]+(?![a-zA-Z0-9_.])/, source) do
+      [literal] -> {:ok, String.to_float(literal), String.replace_prefix(source, literal, "")}
+      nil -> {:error, {:invalid_token, source}}
+    end
+  end
+end
+
+defmodule ArithmeticInput do
+  def lex(source), do: scan(source, [])
+  defp scan("", acc), do: {:ok, Enum.reverse(acc)}
+  defp scan(<<space, rest::binary>>, acc) when space in [32, 9, 10, 13], do: scan(rest, acc)
+  defp scan("+" <> rest, acc), do: scan(rest, [:plus | acc])
+  defp scan("-" <> rest, acc), do: scan(rest, [:minus | acc])
+  defp scan("*" <> rest, acc), do: scan(rest, [:multiply | acc])
+  defp scan("/" <> rest, acc), do: scan(rest, [:divide | acc])
+  defp scan("(" <> rest, acc), do: scan(rest, [:lparen | acc])
+  defp scan(")" <> rest, acc), do: scan(rest, [:rparen | acc])
+  defp scan(source, acc) do
+    with {:ok, number, rest} <- DecimalLiteral.read(source) do
+      scan(rest, [{:number, number} | acc])
+    end
+  end
+end
+```
+
+```elixir
+defmodule ArithmeticOps do
+  def negate(value) when is_float(value), do: {:ok, -value}
+  def negate(_value), do: {:error, :expected_number}
+  def apply(op, left, right) when is_float(left) and is_float(right), do: numeric(op, left, right)
+  def apply(_op, _left, _right), do: {:error, :type_mismatch}
+  defp numeric(:plus, left, right), do: {:ok, left + right}
+  defp numeric(:minus, left, right), do: {:ok, left - right}
+  defp numeric(:multiply, left, right), do: {:ok, left * right}
+  defp numeric(:divide, _left, right) when right == 0.0, do: {:error, :division_by_zero}
+  defp numeric(:divide, left, right), do: {:ok, left / right}
+  defp numeric(_op, _left, _right), do: {:error, :unknown_operator}
+end
+```
+
+```elixir
+import ExUnit.Assertions
+```
+
+**🏋️ Échauffement · `when op in [...]`.** Une garde `when` réserve une
+clause à certains arguments : `when op in [:plus, :minus]` l'accepte pour
+ces deux atomes seulement. Donnons un rang à chaque opérateur, 1 pour les
+sommes, 2 pour les produits ; un atome qui n'est pas un opérateur ne
+trouve aucune clause.
+
+```elixir
+defmodule Rang do
+  # les sommes : rang 1
+  def of(op) when op in [:plus, :minus], do: 1
+  # À vous : la clause des produits, rang 2, sur le modèle de celle des sommes.
+end
+
+assert Rang.of(:minus) == 1
+assert Rang.of(:divide) == 2
+assert_raise FunctionClauseError, fn -> Rang.of(:lparen) end
+```
+
+## Deux lecteurs, l'un au-dessus de l'autre
+
+Le lecteur du carnet 1 se dédouble, un lecteur par niveau de priorité. `sum`
+lit un produit, puis, tant qu'un `+` ou un `-` suit, un autre produit : ses
+opérandes sont des produits entiers. `product` a **exactement** la même
+forme, avec `*` et `/`, et des nombres pour opérandes. Le premier `product`
+s'arrête donc devant un `+`, qu'il laisse à `sum`. Le poly, chapitre 2,
+« Une somme de produits », suit ce mécanisme pas à pas.
+
+![Sur 1.0 + 2.0 * 3.0, sum consomme tous les tokens, le premier product s'arrête devant +, le second absorbe 2.0 * 3.0 ; chaque lecteur rend l'arbre lu avec le reste](https://ap-2026.noce.fr/diagrams/ap2/poly-lecteurs.svg)
+
+> 💡 `{left, rest} = product(tokens)` appelle le lecteur du dessous et
+> récupère son arbre et son reste
+> ([slides, page 9](https://ap-2026.noce.fr/slides/AP2.html#9)), exactement
+> comme `read` appelait `number/1` au carnet 1.
+
+_`sum` et `sum_more` sont fournies avec la clause de `:plus` ; ajoutez
+`:minus`. Écrivez ensuite `product` à la place du `nil`, et sa compagne
+`product_more` : c'est la copie de `sum` et `sum_more`, avec `:multiply`,
+`:divide` et `number` à la place de `product`. Tant que `product` rend
+`nil`, le compilateur prévient que `tokens` et `number/1` ne servent pas :
+ces avertissements disparaîtront avec votre code._
+
+```elixir
+defmodule ArithmeticParser do
+  # Le texte entier doit être lu ; sinon, les tokens en trop sont refusés.
+  def parse(tokens) do
+    case sum(tokens) do
+      {tree, []} -> {:ok, tree}
+      {_tree, rest} -> {:error, {:unexpected_tokens, rest}}
+    end
+  end
+
+  # Priorité basse : l'addition et la soustraction, entre des produits.
+  def sum(tokens) do
+    {left, rest} = product(tokens)
+    sum_more(left, rest)
+  end
+
+  # Un + suit la somme déjà lue : lire le produit de droite, construire le
+  # nœud, et continuer avec lui.
+  defp sum_more(left, [:plus | rest]) do
+    {right, rest} = product(rest)
+    sum_more({:binary, :plus, left, right}, rest)
+  end
+
+  # À vous : la clause de :minus, sur le modèle de :plus.
+
+  # Ni + ni - : la somme est finie.
+  defp sum_more(left, rest), do: {left, rest}
+
+  # Priorité haute : la multiplication et la division, entre des nombres.
+  def product(tokens) do
+    nil # À vous de jouer : product, puis product_more en dessous.
+  end
+
+  # Un nombre en tête : la feuille, et le reste.
+  defp number([{:number, value} | rest]), do: {{:number, value}, rest}
+end
+```
+
+Prédisez la racine de chacun des deux premiers arbres, puis lancez.
+
+```elixir
+{:ok, tokens} = ArithmeticInput.lex("1.0 + 2.0 * 3.0")
+assert ArithmeticParser.parse(tokens) == {:ok, tree_1}
+{:ok, tokens} = ArithmeticInput.lex("2.0 * 3.0 + 4.0")
+assert ArithmeticParser.parse(tokens) == {:ok, tree_2}
+```
+
+Les soustractions se groupent toujours à gauche, et la multiplication passe
+avant elles :
+
+```elixir
+{:ok, tokens} = ArithmeticInput.lex("8.0 - 3.0 - 1.0")
+assert ArithmeticParser.parse(tokens) ==
+  {:ok, {:binary, :minus, {:binary, :minus, {:number, 8.0}, {:number, 3.0}}, {:number, 1.0}}}
+{:ok, tokens} = ArithmeticInput.lex("2.0 - 1.0 * 4.0")
+assert ArithmeticParser.parse(tokens) ==
+  {:ok, {:binary, :minus, {:number, 2.0}, {:binary, :multiply, {:number, 1.0}, {:number, 4.0}}}}
+{:ok, tokens} = ArithmeticInput.lex("8.0 / 2.0 / 2.0")
+assert ArithmeticParser.parse(tokens) == {:ok, tree_3}
+```
+
+La brique montre la frontière : les tokens que `product` consomme, et
+ceux qu'il laisse à `sum`. Prédisez où elle tombe pour chacun de ces deux
+textes, puis évaluez.
+
+```elixir
+{:ok, tokens_2} = ArithmeticInput.lex("2.0 * 3.0 + 4.0")
+{:ok, tokens_4} = ArithmeticInput.lex("2.0 - 1.0 * 4.0")
+```
+
+```elixir
+CoursAP.Lecteur.essayer(tokens_2, &ArithmeticParser.product/1)
+```
+
+```elixir
+CoursAP.Lecteur.essayer(tokens_4, &ArithmeticParser.product/1)
+```
+
+### Si vous bloquez
+
+`product` et `product_more` sont la copie de `sum` et `sum_more` : changez
+les noms, les atomes, et lisez les opérandes avec `number`. Dans
+`sum_more`, l'opérande droit se lit avec `product(rest)`, jamais avec
+`number(rest)`, sinon `2.0 - 1.0 * 4.0` perd sa priorité. Une `MatchError`
+sur `nil` signale que `product` n'est pas encore écrite.
+
+## Votre évaluateur, sans changement
+
+Recopiez ici votre module `Interpreter` du carnet 1, **sans rien y
+changer**. Prédisez : que vaut maintenant `1.0 + 2.0 * 3.0` ?
+
+```elixir
+# Recopiez ici votre module Interpreter du carnet 1, tel quel.
+```
+
+```elixir
+assert Interpreter.eval(tree_1) == {:ok, 7.0}
+assert Interpreter.eval(tree_2) == {:ok, 10.0}
+assert Interpreter.eval(tree_3) == {:ok, 2.0}
+{:ok, tokens} = ArithmeticInput.lex("2.0 - 1.0 * 4.0")
+{:ok, tree} = ArithmeticParser.parse(tokens)
+assert Interpreter.eval(tree) == {:ok, -2.0}
+```
+
+`1.0 + 2.0 * 3.0` vaut enfin `7.0`, et `2.0 - 1.0 * 4.0`, qui valait `4.0`
+au carnet 1, vaut `-2.0`. Vous n'avez pas touché à l'évaluateur : seul
+l'arbre a changé. La priorité est une affaire de construction, pas de
+calcul.
+
+**🧭 Culture · Elixir a aussi un arbre.** Elixir construit lui aussi un
+arbre de votre code avant de le compiler, et `quote` le montre. Évaluez la
+cellule : quelle est la racine, et comment Elixir écrit-il un nœud ? Le
+poly, chapitre 2, « Un arbre est une donnée récursive », raconte d'où vient
+cette idée.
+
+```elixir
+quote do: 1.0 + 2.0 * 3.0
+```
+
+## Petits puzzles
+
+**Le reste appartient à l'autre lecteur.** `product/1` et `sum/1` sont
+publiques : essayez-les seules. Prédisez l'arbre et le reste que rend
+`product/1` sur `2.0 * 3.0 + 4.0`, puis sur `1.0 + 2.0`, puis ce que rend
+`sum/1` sur le premier texte.
+
+```elixir
+{:ok, tokens} = ArithmeticInput.lex("2.0 * 3.0 + 4.0")
+assert ArithmeticParser.product(tokens) ==
+  {{:binary, :multiply, {:number, 2.0}, {:number, 3.0}}, [:plus, {:number, 4.0}]}
+assert ArithmeticParser.sum(tokens) == {tree_2, []}
+{:ok, tokens} = ArithmeticInput.lex("1.0 + 2.0")
+assert ArithmeticParser.product(tokens) == {{:number, 1.0}, [:plus, {:number, 2.0}]}
+```
+
+> ⚠️ Livebook affiche peut-être un reste comme `[number: 2.0]` : c'est la
+> même liste que `[{:number, 2.0}]`, écrite en abrégé (une *keyword list*,
+> chapitre 1 du poly).
+
+**L'intrus.** Trois arbres prétendent représenter `2.0 + 3.0 * 4.0`. Un
+seul est celui que construit votre lecteur : nommez-le. Calculez ensuite
+les trois avec votre évaluateur : deux valent pourtant `14.0` !
+
+```elixir
+candidat_1 = {:binary, :multiply, {:binary, :plus, {:number, 2.0}, {:number, 3.0}}, {:number, 4.0}}
+candidat_2 = {:binary, :plus, {:binary, :multiply, {:number, 3.0}, {:number, 4.0}}, {:number, 2.0}}
+candidat_3 = {:binary, :plus, {:number, 2.0}, {:binary, :multiply, {:number, 3.0}, {:number, 4.0}}}
+le_bon = nil
+{:ok, tokens} = ArithmeticInput.lex("2.0 + 3.0 * 4.0")
+assert ArithmeticParser.parse(tokens) == {:ok, le_bon}
+```
+
+**L'arbre à réparer.** Cet arbre prétend représenter
+`8.0 - 2.0 * 3.0 - 1.0`, mais la seconde soustraction est mal accrochée.
+Réparez-le à la main, puis comparez la valeur de l'arbre faux et du bon.
+
+```elixir
+repare = {:binary, :minus, {:number, 8.0},
+  {:binary, :minus, {:binary, :multiply, {:number, 2.0}, {:number, 3.0}}, {:number, 1.0}}}
+{:ok, tokens} = ArithmeticInput.lex("8.0 - 2.0 * 3.0 - 1.0")
+assert ArithmeticParser.parse(tokens) == {:ok, repare}
+```
+
+**🧩 Casse-tête · qui est la racine ?** Écrivez `Racine.rang/1`, qui rend
+le rang de l'opérateur à la racine d'un arbre, avec votre `Rang.of/1`.
+Puis, sans lancer : un texte sans parenthèses contient un `+` ou un `-` ;
+quel rang a forcément sa racine, et pourquoi ?
+
+```elixir
+defmodule Racine do
+  def rang(_tree), do: nil # À vous de jouer : le rang de l'opérateur racine
+end
+
+assert Racine.rang(tree_1) == 1
+assert Racine.rang(tree_2) == 1
+assert Racine.rang(tree_3) == 2
+```
+
+**🧩 Casse-tête · le texte retrouvé.** Voici un arbre : écrivez un texte
+que votre lecteur lit exactement en cet arbre.
+
+```elixir
+cible = {:binary, :minus,
+  {:binary, :multiply, {:number, 2.0}, {:number, 3.0}},
+  {:binary, :divide, {:number, 8.0}, {:number, 4.0}}}
+texte = "0.0" # à remplacer par un texte que votre lecteur lit exactement en cible
+{:ok, tokens} = ArithmeticInput.lex(texte)
+assert ArithmeticParser.parse(tokens) == {:ok, cible}
+```
+
+Et
+`{:binary, :multiply, {:binary, :plus, {:number, 1.0}, {:number, 2.0}}, {:number, 3.0}}`,
+que le carnet 1 construisait pour `1.0 + 2.0 * 3.0` : quel texte le donne
+maintenant ?
+
+### 🚀 Pour ceux qui avancent vite
+
+**Réafficher l'arbre.** `Printer.show/1` rend le texte entièrement
+parenthésé d'un arbre : `tree_1` devient `"(1.0 + (2.0 * 3.0))"`. Une
+clause par sorte de nœud, comme votre évaluateur ; `"#{value}"` écrit un
+nombre dans une chaîne, et `<>` concatène.
+
+```elixir
+# Votre module Printer, puis un assert sur tree_1 et tree_3.
+```
+
+**Lisp écrit l'arbre.** `Lisp.show/1` écrit l'opérateur devant ses deux
+enfants, le tout entre parenthèses : `tree_1` devient
+`"(+ 1.0 (* 2.0 3.0))"`. Que devient `tree_3` ?
+
+```elixir
+# Votre module Lisp, puis un assert sur tree_1 et tree_3.
+```
+
+**🧭 Culture · Lisp.** Lisp, né en 1958, se programme directement dans
+cette écriture : on y tape l'arbre tel quel, sans priorités à retenir.
+C'est le plus vieux langage encore vivant après Fortran, et ses
+parenthèses sont celles de notre arbre ; le poly, chapitre 2, « Un arbre
+est une donnée récursive », dit comment McCarthy l'a décrit.
+
+**Chaque langage choisit ses priorités.** Prédisez `-2 ** 2` et
+`2 ** 3 ** 2` en Elixir, vérifiez dans une cellule, puis comparez au
+schéma : Python et Elixir ne groupent pas la puissance de la même façon.
+
+![Pour -2 ** 2, Python met la négation à la racine et obtient -4, Excel et Elixir mettent la puissance à la racine et obtiennent 4 ; pour 2 ** 3 ** 2, Python groupe à droite et obtient 512, Excel et Elixir groupent à gauche et obtiennent 64](https://ap-2026.noce.fr/diagrams/ap2/precedence-languages.svg)
+
+## Et ensuite
+
+Le carnet 3 ajoute les parenthèses : vous y recopierez vos clauses `:minus`
+et `:divide`, et votre `Interpreter`, toujours tel quel.
+
+Un bout de syntaxe vous manque ? Le chapitre 1 du
+[poly](https://ap-2026.noce.fr/poly/poly-elixir.pdf) se consulte au besoin ;
+le chapitre 2 reprend cette séance.
+
+Pour toute question, vous pouvez me contacter par email :
+[aurelien.noce@minesparis.psl.eu](mailto:aurelien.noce@minesparis.psl.eu).
